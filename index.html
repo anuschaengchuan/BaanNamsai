@@ -540,7 +540,7 @@ function showStatusModal(bikeId) {
 
   const houseOptions = HOUSES.map(h => `
     <div style="display:flex;gap:6px;margin-bottom:4px">
-      <div class="modal-option${current===h.en?' selected':''}" style="flex:1;margin-bottom:0" onclick="setStatus(${bikeId},'${h.en}');closeModal()">
+      <div class="modal-option${current===h.en?' selected':''}" style="flex:1;margin-bottom:0" onclick="_saveStatusAndClose(${bikeId},'${h.en}')">
         ${h.en}
       </div>
       <div class="modal-option" style="margin-bottom:0;padding:11px 10px;font-size:11px;color:#999;white-space:nowrap" onclick="_selectHouseForBike(${bikeId},'${h.en}')">
@@ -551,9 +551,9 @@ function showStatusModal(bikeId) {
   _showModal(`
     <div class="modal-title">${b.name} — Assignment</div>
     ${returnInfo}
-    <div class="modal-option${current==='Free'?' selected':''}" onclick="setStatus(${bikeId},'Free');closeModal()">${t('free')}</div>
+    <div class="modal-option${current==='Free'?' selected':''}" onclick="_saveStatusAndClose(${bikeId},'Free')">${t('free')}</div>
     ${houseOptions}
-    <div class="modal-option${current==='Unavailable'?' selected':''}" onclick="setStatus(${bikeId},'Unavailable');closeModal()">${t('unavail')}</div>
+    <div class="modal-option${current==='Unavailable'?' selected':''}" onclick="_saveStatusAndClose(${bikeId},'Unavailable')">${t('unavail')}</div>
     <div class="modal-btns" style="margin-top:8px">
       <button class="cancel-btn" onclick="closeModal()">Cancel</button>
     </div>`);
@@ -571,22 +571,35 @@ function _selectHouseForBike(bikeId, houseName) {
   setTimeout(() => document.getElementById('rental-days')?.focus(), 50);
 }
 
-function _confirmHouseAssign(bikeId, houseName) {
+async function _confirmHouseAssign(bikeId, houseName) {
   const days = parseInt(document.getElementById('rental-days')?.value || '');
   const returnAt = isNaN(days) || days < 1 ? null : Date.now() + days * 86400000;
-  setStatus(bikeId, houseName, returnAt);
-  closeModal();
+  if (await setStatus(bikeId, houseName, returnAt)) closeModal();
 }
 
-function setStatus(id, val, returnAt = null) {
-  if (!auth.currentUser) { signIn(); return; }
+async function _saveStatusAndClose(id, val) {
+  if (await setStatus(id, val)) closeModal();
+}
+
+async function setStatus(id, val, returnAt = null) {
+  if (!auth.currentUser) { signIn(); return false; }
   const update = {
     status: val,
     returnAt: returnAt,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
     updatedBy: auth.currentUser.displayName
   };
-  db.collection('bikes').doc('bike'+id).update(update);
+  try {
+    await db.collection('bikes').doc('bike'+id).set(update, { merge: true });
+    bikeData[id] = { ...(bikeData[id] || {}), status: val, returnAt, updatedBy: auth.currentUser.displayName };
+    localStorage.setItem('bikeCache', JSON.stringify(bikeData));
+    renderAll();
+    return true;
+  } catch (err) {
+    console.error('Could not save bike status', err);
+    alert('Could not save. Please check your connection and try again.');
+    return false;
+  }
 }
 
 function _checkReturnDates() {
@@ -601,11 +614,14 @@ function _checkReturnDates() {
 /* ═══════════════════════════════════════════
    BIKE — SERVICE HISTORY
 ═══════════════════════════════════════════ */
-function _delSvcEntry(bikeId, entryId) {
+async function _delSvcEntry(bikeId, entryId) {
   const prev = bikeData[bikeId]?.serviceHistory || [];
   const next = prev.filter(s => s.id !== entryId);
-  if (_editingSvcEntryId === entryId) _editingSvcEntryId = null;
-  _saveBikeServiceHistory(bikeId, next);
+  if (await _saveBikeServiceHistory(bikeId, next)) {
+    if (_editingSvcEntryId === entryId) _editingSvcEntryId = null;
+    _renderSvcModal(bikeId);
+    renderAll();
+  }
 }
 
 /* ═══════════════════════════════════════════
@@ -753,12 +769,20 @@ function _showModal(html) {
 
 // Date modal (tax, insurance, aircon, fire alarm)
 function editBikeDate(id, field, title, currentVal) {
-  _pendingSave = () => {
+  _pendingSave = async () => {
     const raw = document.getElementById('mdate')?.value;
     const val = fromInputDate(raw);
     if (!val) { alert('Please select a date'); return; }
-    db.collection('bikes').doc('bike'+id).update({ [field]: val });
-    closeModal();
+    try {
+      await db.collection('bikes').doc('bike'+id).set({ [field]: val }, { merge: true });
+      bikeData[id] = { ...(bikeData[id] || {}), [field]: val };
+      localStorage.setItem('bikeCache', JSON.stringify(bikeData));
+      closeModal();
+      renderAll();
+    } catch (err) {
+      console.error('Could not save bike date', err);
+      alert('Could not save. Please check your connection and try again.');
+    }
   };
   _showModal(`
     <div class="modal-title">${title}</div>
@@ -832,13 +856,17 @@ function _renderSvcModal(bikeId) {
   </div>`;
 }
 
-function _saveBikeServiceHistory(bikeId, next) {
-  bikeData[bikeId] = { ...(bikeData[bikeId] || {}), serviceHistory: next };
-  localStorage.setItem('bikeCache', JSON.stringify(bikeData));
-  _renderSvcModal(bikeId);
-  db.collection('bikes').doc('bike'+bikeId).update({
-    serviceHistory: next
-  });
+async function _saveBikeServiceHistory(bikeId, next) {
+  try {
+    await db.collection('bikes').doc('bike'+bikeId).set({ serviceHistory: next }, { merge: true });
+    bikeData[bikeId] = { ...(bikeData[bikeId] || {}), serviceHistory: next };
+    localStorage.setItem('bikeCache', JSON.stringify(bikeData));
+    return true;
+  } catch (err) {
+    console.error('Could not save bike service history', err);
+    alert('Could not save. Please check your connection and try again.');
+    return false;
+  }
 }
 
 function _editSvcEntry(bikeId, entryId) {
@@ -851,7 +879,7 @@ function _cancelSvcEdit(bikeId) {
   _renderSvcModal(bikeId);
 }
 
-function _saveSvcEntry(bikeId) {
+async function _saveSvcEntry(bikeId) {
   const date = fromInputDate(document.getElementById('msdate')?.value);
   const mileageRaw = document.getElementById('msmileage')?.value?.trim() || '';
   const note = document.getElementById('msnote')?.value?.trim();
@@ -861,8 +889,11 @@ function _saveSvcEntry(bikeId) {
   const next = _editingSvcEntryId
     ? prev.map(s => s.id === _editingSvcEntryId ? { ...s, date, mileage: mileageRaw, note } : s)
     : [...prev, { id: uid(), date, mileage: mileageRaw, note }];
-  _editingSvcEntryId = null;
-  _saveBikeServiceHistory(bikeId, next);
+  if (await _saveBikeServiceHistory(bikeId, next)) {
+    _editingSvcEntryId = null;
+    _renderSvcModal(bikeId);
+    renderAll();
+  }
 }
 
 
